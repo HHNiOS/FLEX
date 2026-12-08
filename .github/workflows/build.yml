@@ -1,4 +1,4 @@
-name: Build FLEX (iOS)
+name: Build FLEX (Rootful & Rootless DEB)
 
 on:
   push:
@@ -21,13 +21,18 @@ on:
         required: true
         default: '12.0'
         type: string
+      package_version:
+        description: 'DEB package version'
+        required: true
+        default: '5.22.10'
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build:
-    name: Build FLEX Framework, XCFramework & Dylib
+    name: Build Rootful & Rootless DEB
     runs-on: macos-15
 
     env:
@@ -35,16 +40,24 @@ jobs:
       SCHEME: FLEX
       CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
       MIN_IOS: ${{ github.event.inputs.deployment_target || '12.0' }}
+      PKG_VER: ${{ github.event.inputs.package_version || '5.22.10' }}
+      PKG_ID: com.hhnios.flex
       OUT_DIR: build_output
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Show Xcode version
-        run: xcodebuild -version
+      - name: Install dpkg and ldid
+        run: brew install dpkg ldid
 
-      - name: Archive FLEX (iOS Device - arm64)
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          dpkg-deb --version | head -n 1
+          which ldid
+
+      - name: Archive FLEX.framework (iOS arm64)
         run: |
           xcodebuild archive \
             -project "$PROJECT" \
@@ -61,61 +74,132 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM=""
 
-      - name: Archive FLEX (iOS Simulator)
+      - name: Compile FLEXLoader.dylib (iOS arm64)
         run: |
-          xcodebuild archive \
-            -project "$PROJECT" \
-            -scheme "$SCHEME" \
-            -configuration "$CONFIG" \
-            -destination "generic/platform=iOS Simulator" \
-            -archivePath "$OUT_DIR/FLEX-Sim.xcarchive" \
-            SKIP_INSTALL=NO \
-            BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
-            ENABLE_BITCODE=NO \
-            IPHONEOS_DEPLOYMENT_TARGET="$MIN_IOS" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM=""
+          mkdir -p "$OUT_DIR/tweak"
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min="$MIN_IOS" \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -framework UIKit \
+            -framework Foundation \
+            -o "$OUT_DIR/tweak/FLEXLoader.dylib" \
+            Tweak/FLEXLoader.m
 
-      - name: Create XCFramework & Package Artifacts
+      - name: Build Rootful DEB (iphoneos-arm)
         run: |
           mkdir -p "$OUT_DIR/dist"
-
+          STAGE="$OUT_DIR/pkg-rootful"
           IOS_FW="$OUT_DIR/FLEX-iOS.xcarchive/Products/Library/Frameworks/FLEX.framework"
-          SIM_FW="$OUT_DIR/FLEX-Sim.xcarchive/Products/Library/Frameworks/FLEX.framework"
 
-          # 1. Build XCFramework (iOS + Simulator)
-          xcodebuild -create-xcframework \
-            -framework "$IOS_FW" \
-            -framework "$SIM_FW" \
-            -output "$OUT_DIR/dist/FLEX.xcframework"
+          mkdir -p "$STAGE/DEBIAN"
+          mkdir -p "$STAGE/Library/Frameworks"
+          mkdir -p "$STAGE/Library/MobileSubstrate/DynamicLibraries"
 
-          # 2. Ad-hoc sign iOS framework & zip
-          cp -R "$IOS_FW" "$OUT_DIR/dist/FLEX.framework"
-          codesign --force --deep --sign - "$OUT_DIR/dist/FLEX.framework"
-          (cd "$OUT_DIR/dist" && zip -r -y "FLEX-iOS.framework.zip" "FLEX.framework")
+          cp -R "$IOS_FW" "$STAGE/Library/Frameworks/FLEX.framework"
+          rm -rf "$STAGE/Library/Frameworks/FLEX.framework/_CodeSignature"
+          install_name_tool -id "/Library/Frameworks/FLEX.framework/FLEX" \
+            "$STAGE/Library/Frameworks/FLEX.framework/FLEX"
+          ldid -S "$STAGE/Library/Frameworks/FLEX.framework/FLEX"
 
-          # 3. Extract standalone FLEX.dylib for IPA injection
+          cp "$OUT_DIR/tweak/FLEXLoader.dylib" \
+            "$STAGE/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.dylib"
+          install_name_tool -id "/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.dylib" \
+            "$STAGE/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.dylib"
+          ldid -S "$STAGE/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.dylib"
+
+          cp "Tweak/FLEXLoader.plist" \
+            "$STAGE/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.plist"
+
+          cat > "$STAGE/DEBIAN/control" <<EOF
+          Package: ${PKG_ID}
+          Name: FLEX
+          Version: ${PKG_VER}
+          Architecture: iphoneos-arm
+          Description: In-app debugging and exploration tool for iOS (3-finger long press to toggle)
+          Maintainer: HHNiOS
+          Author: FLEX Team & HHNiOS
+          Section: Development
+          Depends: firmware (>= ${MIN_IOS}), mobilesubstrate
+          EOF
+
+          chmod 0755 "$STAGE/DEBIAN"
+          chmod 0644 "$STAGE/DEBIAN/control"
+          chmod 0755 "$STAGE/Library/Frameworks/FLEX.framework/FLEX"
+          chmod 0755 "$STAGE/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.dylib"
+          chmod 0644 "$STAGE/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.plist"
+
+          DEB_FILE="$OUT_DIR/dist/${PKG_ID}_${PKG_VER}_iphoneos-arm.deb"
+          dpkg-deb -Zgzip --root-owner-group -b "$STAGE" "$DEB_FILE"
+          dpkg-deb -I "$DEB_FILE"
+          dpkg-deb -c "$DEB_FILE"
+
+      - name: Build Rootless DEB (iphoneos-arm64)
+        run: |
+          mkdir -p "$OUT_DIR/dist"
+          STAGE="$OUT_DIR/pkg-rootless"
+          IOS_FW="$OUT_DIR/FLEX-iOS.xcarchive/Products/Library/Frameworks/FLEX.framework"
+
+          mkdir -p "$STAGE/DEBIAN"
+          mkdir -p "$STAGE/var/jb/Library/Frameworks"
+          mkdir -p "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries"
+
+          cp -R "$IOS_FW" "$STAGE/var/jb/Library/Frameworks/FLEX.framework"
+          rm -rf "$STAGE/var/jb/Library/Frameworks/FLEX.framework/_CodeSignature"
+          install_name_tool -id "@rpath/FLEX.framework/FLEX" \
+            "$STAGE/var/jb/Library/Frameworks/FLEX.framework/FLEX"
+          ldid -S "$STAGE/var/jb/Library/Frameworks/FLEX.framework/FLEX"
+
+          cp "$OUT_DIR/tweak/FLEXLoader.dylib" \
+            "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.dylib"
+          install_name_tool -id "@rpath/FLEXLoader.dylib" \
+            "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.dylib"
+          ldid -S "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.dylib"
+
+          cp "Tweak/FLEXLoader.plist" \
+            "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.plist"
+
+          cat > "$STAGE/DEBIAN/control" <<EOF
+          Package: ${PKG_ID}
+          Name: FLEX (Rootless)
+          Version: ${PKG_VER}
+          Architecture: iphoneos-arm64
+          Description: In-app debugging and exploration tool for iOS Rootless (3-finger long press to toggle)
+          Maintainer: HHNiOS
+          Author: FLEX Team & HHNiOS
+          Section: Development
+          Depends: firmware (>= ${MIN_IOS}), mobilesubstrate
+          EOF
+
+          chmod 0755 "$STAGE/DEBIAN"
+          chmod 0644 "$STAGE/DEBIAN/control"
+          chmod 0755 "$STAGE/var/jb/Library/Frameworks/FLEX.framework/FLEX"
+          chmod 0755 "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.dylib"
+          chmod 0644 "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/FLEXLoader.plist"
+
+          DEB_FILE="$OUT_DIR/dist/${PKG_ID}_${PKG_VER}_iphoneos-arm64.deb"
+          dpkg-deb -Zgzip --root-owner-group -b "$STAGE" "$DEB_FILE"
+          dpkg-deb -I "$DEB_FILE"
+          dpkg-deb -c "$DEB_FILE"
+
+      - name: Package Standalone FLEX.dylib & Framework
+        run: |
+          IOS_FW="$OUT_DIR/FLEX-iOS.xcarchive/Products/Library/Frameworks/FLEX.framework"
           cp "$IOS_FW/FLEX" "$OUT_DIR/dist/FLEX.dylib"
           install_name_tool -id "@rpath/FLEX.dylib" "$OUT_DIR/dist/FLEX.dylib"
-          codesign --force --sign - "$OUT_DIR/dist/FLEX.dylib"
-
-          # 4. Zip XCFramework
-          (cd "$OUT_DIR/dist" && zip -r -y "FLEX.xcframework.zip" "FLEX.xcframework")
-
-          # Verify Mach-O binaries
-          file "$OUT_DIR/dist/FLEX.dylib"
-          otool -L "$OUT_DIR/dist/FLEX.dylib"
+          ldid -S "$OUT_DIR/dist/FLEX.dylib"
           ls -lh "$OUT_DIR/dist"
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: FLEX-${{ env.CONFIG }}
+          name: FLEX-DEB-${{ env.CONFIG }}
           path: |
-            build_output/dist/FLEX-iOS.framework.zip
-            build_output/dist/FLEX.xcframework.zip
+            build_output/dist/*.deb
             build_output/dist/FLEX.dylib
           retention-days: 30
 
@@ -124,7 +208,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            build_output/dist/FLEX-iOS.framework.zip
-            build_output/dist/FLEX.xcframework.zip
+            build_output/dist/*.deb
             build_output/dist/FLEX.dylib
           generate_release_notes: true
