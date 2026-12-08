@@ -1,0 +1,130 @@
+name: Build FLEX (iOS)
+
+on:
+  push:
+    branches: [ master, main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ master, main ]
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 'Build configuration'
+        required: true
+        default: 'Release'
+        type: choice
+        options:
+          - Release
+          - Debug
+      deployment_target:
+        description: 'Minimum iOS deployment target'
+        required: true
+        default: '12.0'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build FLEX Framework, XCFramework & Dylib
+    runs-on: macos-15
+
+    env:
+      PROJECT: FLEX.xcodeproj
+      SCHEME: FLEX
+      CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
+      MIN_IOS: ${{ github.event.inputs.deployment_target || '12.0' }}
+      OUT_DIR: build_output
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Archive FLEX (iOS Device - arm64)
+        run: |
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIG" \
+            -destination "generic/platform=iOS" \
+            -archivePath "$OUT_DIR/FLEX-iOS.xcarchive" \
+            SKIP_INSTALL=NO \
+            BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+            ENABLE_BITCODE=NO \
+            IPHONEOS_DEPLOYMENT_TARGET="$MIN_IOS" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Archive FLEX (iOS Simulator)
+        run: |
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIG" \
+            -destination "generic/platform=iOS Simulator" \
+            -archivePath "$OUT_DIR/FLEX-Sim.xcarchive" \
+            SKIP_INSTALL=NO \
+            BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+            ENABLE_BITCODE=NO \
+            IPHONEOS_DEPLOYMENT_TARGET="$MIN_IOS" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Create XCFramework & Package Artifacts
+        run: |
+          mkdir -p "$OUT_DIR/dist"
+
+          IOS_FW="$OUT_DIR/FLEX-iOS.xcarchive/Products/Library/Frameworks/FLEX.framework"
+          SIM_FW="$OUT_DIR/FLEX-Sim.xcarchive/Products/Library/Frameworks/FLEX.framework"
+
+          # 1. Build XCFramework (iOS + Simulator)
+          xcodebuild -create-xcframework \
+            -framework "$IOS_FW" \
+            -framework "$SIM_FW" \
+            -output "$OUT_DIR/dist/FLEX.xcframework"
+
+          # 2. Ad-hoc sign iOS framework & zip
+          cp -R "$IOS_FW" "$OUT_DIR/dist/FLEX.framework"
+          codesign --force --deep --sign - "$OUT_DIR/dist/FLEX.framework"
+          (cd "$OUT_DIR/dist" && zip -r -y "FLEX-iOS.framework.zip" "FLEX.framework")
+
+          # 3. Extract standalone FLEX.dylib for IPA injection
+          cp "$IOS_FW/FLEX" "$OUT_DIR/dist/FLEX.dylib"
+          install_name_tool -id "@rpath/FLEX.dylib" "$OUT_DIR/dist/FLEX.dylib"
+          codesign --force --sign - "$OUT_DIR/dist/FLEX.dylib"
+
+          # 4. Zip XCFramework
+          (cd "$OUT_DIR/dist" && zip -r -y "FLEX.xcframework.zip" "FLEX.xcframework")
+
+          # Verify Mach-O binaries
+          file "$OUT_DIR/dist/FLEX.dylib"
+          otool -L "$OUT_DIR/dist/FLEX.dylib"
+          ls -lh "$OUT_DIR/dist"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLEX-${{ env.CONFIG }}
+          path: |
+            build_output/dist/FLEX-iOS.framework.zip
+            build_output/dist/FLEX.xcframework.zip
+            build_output/dist/FLEX.dylib
+          retention-days: 30
+
+      - name: Create GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build_output/dist/FLEX-iOS.framework.zip
+            build_output/dist/FLEX.xcframework.zip
+            build_output/dist/FLEX.dylib
+          generate_release_notes: true
